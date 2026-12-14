@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in dotdrift
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and concisely.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Share sanitized `.env` / `.env.example` / command invocation (remove any real secrets!).
+      placeholder: |
+        $ dotdrift check
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: dotdrift & Python version
+      placeholder: "dotdrift 0.1.0, Python 3.12, Windows 11"
+    validations:
+      required: true

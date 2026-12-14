@@ -1,0 +1,15 @@
+- id: dotdrift-check
+  name: dotdrift check (.env.example + secrets)
+  description: Audit .env.example for syntax errors, duplicates, and accidentally committed secrets.
+  entry: dotdrift check --example-only
+  language: python
+  pass_filenames: false
+  always_run: true
+
+- id: dotdrift-scan
+  name: dotdrift scan (code vs .env.example drift)
+  description: Detect environment variables referenced in code that are missing from .env.example.
+  entry: dotdrift scan
+  language: python
+  pass_filenames: false
+  always_run: true
