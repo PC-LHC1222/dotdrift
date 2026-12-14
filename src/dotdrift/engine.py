@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from dotdrift.config import load_config
@@ -16,7 +19,7 @@ from dotdrift.models import (
     Severity,
     SyncResult,
 )
-from dotdrift.parser import parse_env_file
+from dotdrift.parser import merge_env_files, parse_env_file
 from dotdrift.rules import build_effective_rules, validate_env_files
 from dotdrift.scanner import scan_directory
 from dotdrift.secrets import audit_template_secrets, is_sensitive_key, mask_value
@@ -26,6 +29,18 @@ from dotdrift.sync import sync_example
 def _resolve_path(root: Path, candidate: str | Path) -> Path:
     path = Path(candidate)
     return path if path.is_absolute() else root / path
+
+
+def _normalize_env_file_arg(
+    env_file: Path | str | Sequence[Path | str] | None,
+    cfg: DriftConfig,
+) -> list[str]:
+    if env_file is None:
+        return cfg.resolved_env_files()
+    if isinstance(env_file, (str, Path)):
+        return [str(env_file)]
+    items = [str(item) for item in env_file]
+    return items if items else cfg.resolved_env_files()
 
 
 def scan_codebase(
@@ -116,7 +131,7 @@ def scan_codebase(
 
 def check_project(
     root: Path | str = ".",
-    env_file: Path | str | None = None,
+    env_file: Path | str | Sequence[Path | str] | None = None,
     example_file: Path | str | None = None,
     config: DriftConfig | None = None,
     config_path: Path | None = None,
@@ -125,12 +140,14 @@ def check_project(
     strict_extra: bool | None = None,
     check_secrets: bool | None = None,
 ) -> CheckReport:
-    """Run full dotdrift audit on a project directory."""
+    """Run full dotdrift audit on a project directory (supports layered env files)."""
     root_path = Path(root).resolve()
     cfg = config if config is not None else load_config(root_path, config_path)
+    requested_env_files = _normalize_env_file_arg(env_file, cfg)
 
     effective_cfg = DriftConfig(
-        env_file=str(env_file) if env_file is not None else cfg.env_file,
+        env_file=requested_env_files[0],
+        env_files=requested_env_files,
         example_file=str(example_file) if example_file is not None else cfg.example_file,
         strict_extra=cfg.strict_extra if strict_extra is None else strict_extra,
         check_secrets=cfg.check_secrets if check_secrets is None else check_secrets,
@@ -142,38 +159,57 @@ def check_project(
         rules=dict(cfg.rules),
     )
 
-    env_path = _resolve_path(root_path, effective_cfg.env_file)
+    env_paths = [_resolve_path(root_path, item) for item in requested_env_files]
     example_path = _resolve_path(root_path, effective_cfg.example_file)
 
     parsed_example: EnvFile | None = (
         parse_env_file(example_path) if example_path.is_file() else None
     )
+
+    parsed_layers: list[EnvFile] = []
+    missing_env_paths: list[Path] = []
+    if not example_only:
+        for path in env_paths:
+            if path.is_file():
+                parsed_layers.append(parse_env_file(path))
+            else:
+                missing_env_paths.append(path)
+
     parsed_env: EnvFile | None = (
-        None if example_only else (parse_env_file(env_path) if env_path.is_file() else None)
+        None
+        if example_only or not parsed_layers
+        else (parsed_layers[0] if len(parsed_layers) == 1 else merge_env_files(parsed_layers))
     )
 
     findings: list[Finding] = []
     if parsed_example is None and parsed_env is None:
+        primary_missing = env_paths[0]
         raise FileNotFoundError(
-            f"Neither '{env_path}' nor '{example_path}' exists. "
+            f"Neither '{primary_missing}' nor '{example_path}' exists. "
             "Specify --env / --example or run `dotdrift init`."
         )
 
-    if not example_only and parsed_env is None:
-        findings.append(
-            Finding(
-                code="DD002",
-                severity=Severity.ERROR,
-                file=str(env_path),
-                message=f"Environment file '{env_path}' not found",
-                hint=(
-                    f"Copy '{example_path.name}' to '{env_path.name}', "
-                    "or pass `--example-only` in CI environments."
-                ),
+    if not example_only:
+        for missing_path in missing_env_paths:
+            findings.append(
+                Finding(
+                    code="DD002",
+                    severity=Severity.ERROR,
+                    file=str(missing_path),
+                    message=f"Environment file '{missing_path}' not found",
+                    hint=(
+                        f"Copy '{example_path.name}' to '{missing_path.name}', "
+                        "or pass `--example-only` in CI environments."
+                    ),
+                )
             )
-        )
 
-    val_findings, checked_keys = validate_env_files(parsed_env, parsed_example, effective_cfg)
+    val_findings, checked_keys = validate_env_files(
+        parsed_env,
+        parsed_example,
+        effective_cfg,
+        env_layers=parsed_layers if parsed_layers else None,
+    )
     findings.extend(val_findings)
 
     if effective_cfg.check_secrets and parsed_example is not None:
@@ -197,13 +233,77 @@ def check_project(
         scanned_files = scan_report.scanned_files
         findings.extend(scan_report.findings)
 
+    loaded_env_files = [str(layer.path) for layer in parsed_layers if layer.path is not None]
     return CheckReport(
-        env_file=str(env_path) if parsed_env is not None else None,
+        env_file=loaded_env_files[0] if loaded_env_files else None,
+        env_files=loaded_env_files,
         example_file=str(example_path) if parsed_example is not None else None,
         findings=findings,
         checked_keys=checked_keys,
         scanned_files=scanned_files,
     )
+
+
+def build_run_environment(
+    root: Path | str = ".",
+    env_file: Path | str | Sequence[Path | str] | None = None,
+    config: DriftConfig | None = None,
+    config_path: Path | None = None,
+    override: bool = True,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a child process environment dict with merged `.env` layers injected."""
+    root_path = Path(root).resolve()
+    cfg = config if config is not None else load_config(root_path, config_path)
+    requested_env_files = _normalize_env_file_arg(env_file, cfg)
+
+    layers: list[EnvFile] = []
+    for item in requested_env_files:
+        path = _resolve_path(root_path, item)
+        if not path.is_file():
+            raise FileNotFoundError(f"Environment file not found: {path}")
+        layers.append(parse_env_file(path))
+
+    merged = layers[0] if len(layers) == 1 else merge_env_files(layers)
+    child_env = dict(os.environ if base_env is None else base_env)
+    for key, entry in merged.as_dict().items():
+        if override or key not in child_env:
+            child_env[key] = entry.value
+    return child_env
+
+
+def run_with_env(
+    command: Sequence[str],
+    root: Path | str = ".",
+    env_file: Path | str | Sequence[Path | str] | None = None,
+    example_file: Path | str | None = None,
+    config_path: Path | None = None,
+    override: bool = True,
+    allow_drift: bool = False,
+    fail_on_warning: bool = False,
+) -> tuple[CheckReport, int]:
+    """Validate `.env` layers against contract, then run `command` with injected env vars."""
+    if not command:
+        raise ValueError("No command specified to run.")
+
+    report = check_project(
+        root=root,
+        env_file=env_file,
+        example_file=example_file,
+        config_path=config_path,
+    )
+    blocked = report.error_count > 0 or (fail_on_warning and report.warning_count > 0)
+    if blocked and not allow_drift:
+        return report, 1
+
+    child_env = build_run_environment(
+        root=root,
+        env_file=env_file,
+        config_path=config_path,
+        override=override,
+    )
+    completed = subprocess.run(list(command), env=child_env, check=False)
+    return report, completed.returncode
 
 
 def diff_env_files(

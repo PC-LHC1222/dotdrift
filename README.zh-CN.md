@@ -23,13 +23,14 @@
 
 ## 核心特性
 
-- **内联或集中式变量契约**：可直接在 `.env.example` 中通过 `# @dotdrift ...` 注释声明类型与约束，也支持 `.dotdrift.toml` 或 `pyproject.toml`（`[tool.dotdrift]`）。
+- **内联或集中式变量契约 + 多文件分层覆盖**：支持在 `.env.example` 中通过 `# @dotdrift ...` 声明规则，也支持 `.dotdrift.toml` / `pyproject.toml`，并支持 `--env .env --env .env.local` 或 `env_files = [...]` 覆盖链校验。
 - **丰富的内置校验器**：支持 `str`、`int`、`float`、`bool`、`port`、`url`、`email`、`json`、`ip`、`host`、`path`，以及 `required`、`enum`、`pattern`、`min`/`max`、`min_length`/`max_length` 和未替换占位符告警。
 - **模板防密钥泄漏审计**：检测 `.env.example` 中疑似真实密钥（OpenAI、Anthropic、GitHub、AWS、Google、Stripe、Slack、SendGrid、JWT、PEM 私钥）、URL 明文密码及高熵值字符串，同时智能放行常见占位符。
-- **多语言源码漂移扫描**：对 Python 使用 **AST 抽象语法树** 扫描（避免注释与字符串误报），并支持 JavaScript/TypeScript、Go 与 Docker Compose，精准定位“代码里用到了但 `.env.example` 漏写”的变量。
+- **多语言源码漂移扫描**：对 Python 使用 **AST 抽象语法树** 扫描（避免注释与字符串误报），并支持 JavaScript/TypeScript、Go、Rust、Java、Dockerfile、Docker Compose 与 GitHub Actions 工作流。
+- **校验后安全运行 (`dotdrift run`)**：在启动本地开发服务或测试命令前自动校验 `.env` 契约，通过后注入合并后的环境变量并执行子进程命令。
 - **安全同步 `.env.example`**：从 `.env` 生成或增量更新 `.env.example`，保留原有注释和 `@dotdrift` 规则，自动将敏感值替换为安全占位符。
 - **密钥脱敏 Diff**：结构化对比两份 `.env` 文件，默认对敏感键自动打码（需明文可显式加 `--show-values`）。
-- **原生适配 CI 与 `pre-commit`**：支持 `--example-only`、`--format json`、`--format github`（GitHub PR 行内标注）及开箱即用的 `.pre-commit-hooks.yaml`。
+- **原生适配 CI、SARIF 2.1.0 与 `pre-commit`**：支持 `--example-only`、`--format json`、`--format github`（GitHub PR 行内标注）、`--format sarif --output dotdrift.sarif`（GitHub Code Scanning 安全面板）及开箱即用的 `.pre-commit-hooks.yaml`。
 
 ## 安装
 
@@ -70,16 +71,26 @@ OPENAI_API_KEY=your-openai-api-key-here
 # 本地完整检查（比对 .env 与 .env.example + 类型校验 + 模板密钥扫描）
 dotdrift check
 
+# 多环境分层覆盖校验（后文件覆盖前文件）
+dotdrift check --env .env --env .env.local
+
 # 同时扫描源码中的环境变量引用漂移
 dotdrift check --scan
 
 # CI 模式（仓库中不包含 .env）：仅审计 .env.example + 防密钥泄漏 + 代码漂移
 dotdrift check --example-only --scan --format github
+
+# 导出 SARIF 2.1.0 报告接入 GitHub Security / Code Scanning
+dotdrift check --example-only --scan --format sarif --output dotdrift.sarif
 ```
 
 ### 3. 常用子命令
 
 ```bash
+# 先校验 .env 契约，通过后自动注入环境变量并执行命令
+dotdrift run -- uvicorn app.main:app --reload
+dotdrift run --env .env --env .env.local -- pytest -q
+
 # 扫描代码中的环境变量引用并与 .env.example 比对
 dotdrift scan
 

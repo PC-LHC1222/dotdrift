@@ -5,8 +5,96 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
+from typing import Any
 
 from dotdrift.models import CheckReport, DiffReport, Finding, ScanReport, Severity, SyncResult
+
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_SARIF_INFO_URI = "https://github.com/PC-LHC1222/dotdrift"
+
+_RULE_METADATA: dict[str, tuple[str, str, list[str]]] = {
+    "DD001": ("DotenvSyntaxError", "Invalid .env syntax or annotation directive.", ["correctness"]),
+    "DD002": ("MissingEnvFile", "Target .env file was not found.", ["configuration"]),
+    "DD101": ("DuplicateEnvKey", "Duplicate key defined in .env file.", ["maintainability"]),
+    "DD102": (
+        "DuplicateTemplateKey",
+        "Duplicate key defined in .env.example.",
+        ["maintainability"],
+    ),
+    "DD201": (
+        "MissingRequiredVariable",
+        "Required environment variable is missing.",
+        ["correctness"],
+    ),
+    "DD202": ("UndocumentedVariable", "Variable exists in .env but not .env.example.", ["drift"]),
+    "DD203": (
+        "EmptyRequiredVariable",
+        "Required environment variable has an empty value.",
+        ["correctness"],
+    ),
+    "DD204": ("EmptyVariable", "Environment variable has an empty value.", ["correctness"]),
+    "DD301": (
+        "TypeConstraintViolation",
+        "Environment variable violates declared type.",
+        ["correctness"],
+    ),
+    "DD302": (
+        "EnumConstraintViolation",
+        "Environment variable is outside allowed enum values.",
+        ["correctness"],
+    ),
+    "DD303": (
+        "PatternConstraintViolation",
+        "Environment variable does not match regex pattern.",
+        ["correctness"],
+    ),
+    "DD304": (
+        "RangeConstraintViolation",
+        "Numeric environment variable is out of bounds.",
+        ["correctness"],
+    ),
+    "DD305": (
+        "LengthConstraintViolation",
+        "Environment variable violates length constraint.",
+        ["correctness"],
+    ),
+    "DD306": (
+        "UnquotedWhitespace",
+        "Unquoted environment variable has surrounding whitespace.",
+        ["correctness"],
+    ),
+    "DD307": (
+        "UnchangedPlaceholder",
+        "Sensitive or required variable still uses template placeholder.",
+        ["security", "configuration"],
+    ),
+    "DD401": (
+        "LeakedProviderSecret",
+        "Possible real provider API token committed in template.",
+        ["security", "secrets"],
+    ),
+    "DD402": (
+        "LeakedUrlPassword",
+        "Possible real password embedded in template URL.",
+        ["security", "secrets"],
+    ),
+    "DD403": (
+        "HighEntropyTemplateSecret",
+        "High-entropy secret suspected in committed template.",
+        ["security", "secrets"],
+    ),
+    "DD501": (
+        "UndeclaredCodeVariable",
+        "Environment variable referenced in code is missing from .env.example.",
+        ["drift"],
+    ),
+    "DD502": (
+        "UnusedTemplateVariable",
+        "Variable declared in .env.example has no static code reference.",
+        ["drift"],
+    ),
+}
 
 
 def should_use_color(no_color: bool = False) -> bool:
@@ -97,16 +185,99 @@ def format_findings_github(findings: list[Finding]) -> str:
     return "\n".join(lines)
 
 
+def _sarif_level(severity: Severity) -> str:
+    if severity == Severity.ERROR:
+        return "error"
+    if severity == Severity.WARNING:
+        return "warning"
+    return "note"
+
+
+def _normalize_sarif_uri(file_path: str, base_dir: Path | None = None) -> str:
+    p = Path(file_path)
+    if base_dir is not None:
+        try:
+            rel = p.resolve().relative_to(base_dir.resolve())
+            return rel.as_posix()
+        except ValueError:
+            pass
+    return file_path.replace("\\", "/")
+
+
+def format_findings_sarif(
+    findings: list[Finding],
+    tool_version: str = "1.1.0",
+    base_dir: Path | None = None,
+) -> str:
+    """Format findings as an OASIS SARIF 2.1.0 JSON report (GitHub Code Scanning compatible)."""
+    rules_map: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    for finding in findings:
+        if finding.code not in rules_map:
+            name, short_desc, tags = _RULE_METADATA.get(
+                finding.code,
+                (f"DotdriftRule{finding.code}", f"dotdrift finding {finding.code}", ["dotenv"]),
+            )
+            rules_map[finding.code] = {
+                "id": finding.code,
+                "name": name,
+                "shortDescription": {"text": short_desc},
+                "defaultConfiguration": {"level": _sarif_level(finding.severity)},
+                "properties": {"tags": tags},
+            }
+
+        msg = f"{finding.message} ({finding.hint})" if finding.hint else finding.message
+        result_obj: dict[str, Any] = {
+            "ruleId": finding.code,
+            "level": _sarif_level(finding.severity),
+            "message": {"text": msg},
+        }
+        if finding.file:
+            physical: dict[str, Any] = {
+                "artifactLocation": {
+                    "uri": _normalize_sarif_uri(finding.file, base_dir=base_dir),
+                }
+            }
+            if finding.line is not None and finding.line > 0:
+                physical["region"] = {"startLine": finding.line}
+            result_obj["locations"] = [{"physicalLocation": physical}]
+        results.append(result_obj)
+
+    payload: dict[str, Any] = {
+        "$schema": _SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "dotdrift",
+                        "version": tool_version,
+                        "informationUri": _SARIF_INFO_URI,
+                        "rules": [rules_map[k] for k in sorted(rules_map)],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
 def format_check_report(
     report: CheckReport,
     fmt: str = "terminal",
     no_color: bool = False,
+    tool_version: str = "1.1.0",
+    base_dir: Path | None = None,
 ) -> str:
-    """Render a CheckReport in terminal, json, or github format."""
+    """Render a CheckReport in terminal, json, github, or sarif format."""
     if fmt == "json":
         return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
     if fmt == "github":
         return format_findings_github(report.findings)
+    if fmt == "sarif":
+        return format_findings_sarif(report.findings, tool_version=tool_version, base_dir=base_dir)
 
     pal = _Palette(should_use_color(no_color))
     use_unicode = _supports_unicode()
@@ -180,12 +351,16 @@ def format_scan_report(
     report: ScanReport,
     fmt: str = "terminal",
     no_color: bool = False,
+    tool_version: str = "1.1.0",
+    base_dir: Path | None = None,
 ) -> str:
-    """Render a ScanReport in terminal, json, or github format."""
+    """Render a ScanReport in terminal, json, github, or sarif format."""
     if fmt == "json":
         return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
     if fmt == "github":
         return format_findings_github(report.findings)
+    if fmt == "sarif":
+        return format_findings_sarif(report.findings, tool_version=tool_version, base_dir=base_dir)
 
     pal = _Palette(should_use_color(no_color))
     use_unicode = _supports_unicode()

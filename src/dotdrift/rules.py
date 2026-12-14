@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Sequence
 from urllib.parse import urlparse
 
 from dotdrift.models import DriftConfig, EnvEntry, EnvFile, Finding, RuleSpec, Severity
@@ -238,8 +239,9 @@ def validate_env_files(
     env_file: EnvFile | None,
     example_file: EnvFile | None,
     config: DriftConfig,
+    env_layers: Sequence[EnvFile] | None = None,
 ) -> tuple[list[Finding], int]:
-    """Validate `.env` and `.env.example` syntax, drift, duplicates, and typed rules."""
+    """Validate `.env` (or merged layers) and `.env.example` syntax, drift, duplicates, and rules."""
     findings: list[Finding] = []
     effective_rules = build_effective_rules(example_file, config)
 
@@ -255,7 +257,7 @@ def validate_env_files(
                 Finding(
                     code="DD001",
                     severity=Severity.ERROR,
-                    file=example_label,
+                    file=issue.source_file or example_label,
                     line=issue.line,
                     message=f"Syntax error ({issue.code}): {issue.message}",
                 )
@@ -283,26 +285,29 @@ def validate_env_files(
             Finding(
                 code="DD001",
                 severity=Severity.ERROR,
-                file=env_label,
+                file=issue.source_file or env_label,
                 line=issue.line,
                 message=f"Syntax error ({issue.code}): {issue.message}",
             )
         )
 
-    for key, dup_entries in env_file.duplicates().items():
-        if key in config.ignore_keys:
-            continue
-        lines_str = ", ".join(str(e.line) for e in dup_entries)
-        findings.append(
-            Finding(
-                code="DD101",
-                severity=Severity.WARNING,
-                key=key,
-                file=env_label,
-                line=dup_entries[-1].line,
-                message=f"Duplicate key '{key}' in env file (lines {lines_str})",
+    layers_for_dups = list(env_layers) if env_layers is not None else [env_file]
+    for layer in layers_for_dups:
+        layer_label = str(layer.path) if layer.path is not None else env_label
+        for key, dup_entries in layer.duplicates().items():
+            if key in config.ignore_keys:
+                continue
+            lines_str = ", ".join(str(e.line) for e in dup_entries)
+            findings.append(
+                Finding(
+                    code="DD101",
+                    severity=Severity.WARNING,
+                    key=key,
+                    file=layer_label,
+                    line=dup_entries[-1].line,
+                    message=f"Duplicate key '{key}' in env file (lines {lines_str})",
+                )
             )
-        )
 
     env_map = env_file.as_dict()
     example_map = example_file.as_dict() if example_file is not None else {}
@@ -341,15 +346,16 @@ def validate_env_files(
             if key in config.ignore_keys:
                 continue
             if key not in example_map:
+                entry_file = entry.source_file or env_label
                 findings.append(
                     Finding(
                         code="DD202",
                         severity=extra_severity,
                         key=key,
-                        file=env_label,
+                        file=entry_file,
                         line=entry.line,
                         message=(
-                            f"Undocumented variable '{key}' exists in {env_label} "
+                            f"Undocumented variable '{key}' exists in {entry_file} "
                             f"but is missing from {example_label}"
                         ),
                         hint="Run `dotdrift sync --diff` to update your template safely.",
@@ -362,6 +368,7 @@ def validate_env_files(
         if key in config.ignore_keys:
             continue
         checked_keys += 1
+        entry_file = entry.source_file or env_label
         rule = effective_rules.get(key)
 
         # Unquoted leading/trailing whitespace warning (ignoring separator before inline `# comment`)
@@ -383,7 +390,7 @@ def validate_env_files(
                         code="DD306",
                         severity=Severity.WARNING,
                         key=key,
-                        file=env_label,
+                        file=entry_file,
                         line=entry.line,
                         message=f"Unquoted value for '{key}' has surrounding whitespace",
                         hint="Remove extra whitespace or quote the value explicitly.",
@@ -391,14 +398,14 @@ def validate_env_files(
                 )
 
         if rule is not None:
-            findings.extend(validate_entry_against_rule(entry, rule, env_label))
+            findings.extend(validate_entry_against_rule(entry, rule, entry_file))
         elif entry.value == "" and config.check_empty:
             findings.append(
                 Finding(
                     code="DD204",
                     severity=Severity.WARNING,
                     key=key,
-                    file=env_label,
+                    file=entry_file,
                     line=entry.line,
                     message=f"Variable '{key}' has an empty value",
                     hint="Set a value or mark `# @dotdrift allow_empty=true` if intentional.",
@@ -420,7 +427,7 @@ def validate_env_files(
                     code="DD307",
                     severity=Severity.WARNING,
                     key=key,
-                    file=env_label,
+                    file=entry_file,
                     line=entry.line,
                     message=(
                         f"Variable '{key}' still uses the placeholder value from {example_label}"

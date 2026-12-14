@@ -83,6 +83,8 @@ BUILTIN_SYSTEM_VARS: frozenset[str] = frozenset(
 
 _JS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
 _COMPOSE_NAME_RE = re.compile(r"^(?:docker-)?compose(?:\.[^.]+)?\.ya?ml$", re.IGNORECASE)
+_DOCKERFILE_NAME_RE = re.compile(r"^(?:Dockerfile(?:\.[^.]+)?|[^.]+\.Dockerfile)$", re.IGNORECASE)
+_GHA_WORKFLOW_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 
 # JavaScript / TypeScript regexes
 _JS_DOT_RE = re.compile(r"\b(?:process\.env|import\.meta\.env|Bun\.env)\.([A-Z_][A-Z0-9_]*)\b")
@@ -94,8 +96,23 @@ _DENO_ENV_RE = re.compile(r"\bDeno\.env\.get\(\s*['\"]([A-Z_][A-Z0-9_]*)['\"]\s*
 # Go regexes
 _GO_ENV_RE = re.compile(r'\bos\.(?:Getenv|LookupEnv)\(\s*"([A-Z_][A-Z0-9_]*)"\s*\)')
 
-# Docker Compose interpolation: ${VAR}, ${VAR:-default}, ${VAR:?err}
+# Rust regexes
+_RUST_VAR_RE = re.compile(r'\b(?:std::)?env::(?:var|var_os)\(\s*"([A-Z_][A-Z0-9_]*)"\s*\)')
+_RUST_MACRO_RE = re.compile(r'\b(?:option_env|env)!\(\s*"([A-Z_][A-Z0-9_]*)"(?:\s*,[^)]*)?\s*\)')
+
+# Java regexes
+_JAVA_ENV_RE = re.compile(r'\bSystem\.getenv\(\s*"([A-Z_][A-Z0-9_]*)"\s*\)')
+
+# Docker Compose / Dockerfile interpolation: ${VAR}, ${VAR:-default}, ${VAR:?err}
 _COMPOSE_INTERP_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?:[:?+-][^}]*)?\}")
+_DOCKER_ARG_RE = re.compile(r"^\s*ARG\s+([A-Z_][A-Z0-9_]*)\b", re.IGNORECASE)
+_DOCKER_ENV_LINE_RE = re.compile(r"^\s*ENV\s+(.+)$", re.IGNORECASE)
+_DOCKER_ENV_KV_RE = re.compile(r"\b([A-Z_][A-Z0-9_]*)=")
+_DOCKER_ENV_SPACE_RE = re.compile(r"^([A-Z_][A-Z0-9_]*)\s+\S")
+
+# GitHub Actions workflow expressions: ${{ env.FOO }} / ${{ secrets.BAR }}
+_GHA_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}")
+_GHA_REF_RE = re.compile(r"\b(?:env|secrets)\.([A-Z_][A-Z0-9_]*)\b")
 
 
 def _str_constant(node: ast.AST) -> str | None:
@@ -312,6 +329,138 @@ def scan_compose_source(text: str, rel_path: str) -> list[CodeReference]:
     return refs
 
 
+def scan_rust_source(text: str, rel_path: str) -> list[CodeReference]:
+    """Scan Rust source text for std::env::var, var_os, env!, and option_env! references."""
+    refs: list[CodeReference] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        code = _strip_slash_comment(raw_line)
+        for regex in (_RUST_VAR_RE, _RUST_MACRO_RE):
+            for match in regex.finditer(code):
+                refs.append(
+                    CodeReference(
+                        key=match.group(1),
+                        file=rel_path,
+                        line=line_no,
+                        language="rust",
+                        expression=match.group(0),
+                    )
+                )
+    return refs
+
+
+def scan_java_source(text: str, rel_path: str) -> list[CodeReference]:
+    """Scan Java source text for System.getenv references."""
+    refs: list[CodeReference] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        code = _strip_slash_comment(raw_line)
+        for match in _JAVA_ENV_RE.finditer(code):
+            refs.append(
+                CodeReference(
+                    key=match.group(1),
+                    file=rel_path,
+                    line=line_no,
+                    language="java",
+                    expression=match.group(0),
+                )
+            )
+    return refs
+
+
+def scan_dockerfile_source(text: str, rel_path: str) -> list[CodeReference]:
+    """Scan Dockerfile for ARG, ENV, and `${VAR}` references."""
+    refs: list[CodeReference] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        seen_on_line: set[str] = set()
+
+        arg_match = _DOCKER_ARG_RE.match(raw_line)
+        if arg_match:
+            key = arg_match.group(1)
+            seen_on_line.add(key)
+            refs.append(
+                CodeReference(
+                    key=key,
+                    file=rel_path,
+                    line=line_no,
+                    language="dockerfile",
+                    expression=f"ARG {key}",
+                )
+            )
+
+        env_match = _DOCKER_ENV_LINE_RE.match(raw_line)
+        if env_match:
+            rest = env_match.group(1).strip()
+            kv_matches = list(_DOCKER_ENV_KV_RE.finditer(rest))
+            if kv_matches:
+                for m in kv_matches:
+                    key = m.group(1)
+                    if key not in seen_on_line:
+                        seen_on_line.add(key)
+                        refs.append(
+                            CodeReference(
+                                key=key,
+                                file=rel_path,
+                                line=line_no,
+                                language="dockerfile",
+                                expression=f"ENV {key}=...",
+                            )
+                        )
+            else:
+                sp = _DOCKER_ENV_SPACE_RE.match(rest)
+                if sp:
+                    key = sp.group(1)
+                    if key not in seen_on_line:
+                        seen_on_line.add(key)
+                        refs.append(
+                            CodeReference(
+                                key=key,
+                                file=rel_path,
+                                line=line_no,
+                                language="dockerfile",
+                                expression=f"ENV {key}",
+                            )
+                        )
+
+        for interp in _COMPOSE_INTERP_RE.finditer(raw_line):
+            key = interp.group(1)
+            if key not in seen_on_line:
+                seen_on_line.add(key)
+                refs.append(
+                    CodeReference(
+                        key=key,
+                        file=rel_path,
+                        line=line_no,
+                        language="dockerfile",
+                        expression=interp.group(0),
+                    )
+                )
+    return refs
+
+
+def scan_github_actions_source(text: str, rel_path: str) -> list[CodeReference]:
+    """Scan GitHub Actions workflow YAML for `${{ env.* }}` and `${{ secrets.* }}` references."""
+    refs: list[CodeReference] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        for expr_match in _GHA_EXPR_RE.finditer(raw_line):
+            expr_body = expr_match.group(1)
+            for ref_match in _GHA_REF_RE.finditer(expr_body):
+                refs.append(
+                    CodeReference(
+                        key=ref_match.group(1),
+                        file=rel_path,
+                        line=line_no,
+                        language="github-actions",
+                        expression=f"${{{{ {ref_match.group(0)} }}}}",
+                    )
+                )
+    return refs
+
+
 def _is_ignored_path(rel_posix: str, ignore_patterns: list[str]) -> bool:
     for pattern in ignore_patterns:
         norm = pattern.replace("\\", "/").strip("/")
@@ -368,9 +517,22 @@ def scan_directory(
             is_python = suffix == ".py"
             is_js = suffix in _JS_EXTS
             is_go = suffix == ".go"
+            is_rust = suffix == ".rs"
+            is_java = suffix == ".java"
             is_compose = bool(_COMPOSE_NAME_RE.match(filename))
+            is_dockerfile = bool(_DOCKERFILE_NAME_RE.match(filename))
+            is_gha = bool(_GHA_WORKFLOW_RE.match(rel_posix))
 
-            if not (is_python or is_js or is_go or is_compose):
+            if not (
+                is_python
+                or is_js
+                or is_go
+                or is_rust
+                or is_java
+                or is_compose
+                or is_dockerfile
+                or is_gha
+            ):
                 continue
 
             try:
@@ -385,8 +547,16 @@ def scan_directory(
                 refs = scan_js_source(text, rel_posix)
             elif is_go:
                 refs = scan_go_source(text, rel_posix)
-            else:
+            elif is_rust:
+                refs = scan_rust_source(text, rel_posix)
+            elif is_java:
+                refs = scan_java_source(text, rel_posix)
+            elif is_compose:
                 refs = scan_compose_source(text, rel_posix)
+            elif is_dockerfile:
+                refs = scan_dockerfile_source(text, rel_posix)
+            else:
+                refs = scan_github_actions_source(text, rel_posix)
 
             for ref in refs:
                 if ref.key not in excluded_keys:

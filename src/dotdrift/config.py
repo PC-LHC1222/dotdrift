@@ -162,6 +162,7 @@ def parse_config_dict(raw: dict[str, Any]) -> DriftConfig:
 
     return DriftConfig(
         env_file=_expect_str(raw, "env_file", ".env"),
+        env_files=_expect_str_list(raw, "env_files"),
         example_file=_expect_str(raw, "example_file", ".env.example"),
         strict_extra=_expect_bool(raw, "strict_extra", False),
         check_secrets=_expect_bool(raw, "check_secrets", True),

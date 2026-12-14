@@ -62,6 +62,7 @@ class EnvEntry:
     line: int
     raw_value: str
     end_line: int | None = None
+    source_file: str | None = None
     quote: str | None = None
     exported: bool = False
     annotation: RuleSpec | None = None
@@ -75,6 +76,7 @@ class ParseIssue:
     line: int
     code: str
     message: str
+    source_file: str | None = None
 
 
 @dataclass
@@ -161,6 +163,7 @@ class DriftConfig:
     """Project-level configuration loaded from .dotdrift.toml or pyproject.toml."""
 
     env_file: str = ".env"
+    env_files: list[str] = field(default_factory=list)
     example_file: str = ".env.example"
     strict_extra: bool = False
     check_secrets: bool = True
@@ -171,6 +174,10 @@ class DriftConfig:
     allow_placeholders: set[str] = field(default_factory=set)
     rules: dict[str, RuleSpec] = field(default_factory=dict)
 
+    def resolved_env_files(self) -> list[str]:
+        """Return ordered list of env file paths to load and merge."""
+        return list(self.env_files) if self.env_files else [self.env_file]
+
 
 @dataclass
 class CheckReport:
@@ -178,6 +185,7 @@ class CheckReport:
 
     env_file: str | None
     example_file: str | None
+    env_files: list[str] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     checked_keys: int = 0
     scanned_files: int = 0
@@ -202,6 +210,7 @@ class CheckReport:
         return {
             "ok": self.ok,
             "env_file": self.env_file,
+            "env_files": self.env_files,
             "example_file": self.example_file,
             "checked_keys": self.checked_keys,
             "scanned_files": self.scanned_files,

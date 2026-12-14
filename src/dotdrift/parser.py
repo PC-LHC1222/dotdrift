@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from dotdrift.models import EnvEntry, EnvFile, ParseIssue, RuleSpec
@@ -177,6 +179,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
     env_file = EnvFile(path=path, raw_lines=lines)
+    source_label = str(path) if path is not None else None
 
     pending_comments: list[str] = []
     pending_annotation: RuleSpec | None = None
@@ -211,6 +214,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
                             line=line_no,
                             code="E004",
                             message=f"Invalid @dotdrift annotation: {exc}",
+                            source_file=source_label,
                         )
                     )
             idx += 1
@@ -229,6 +233,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
                     line=line_no,
                     code="E001",
                     message=f"Expected 'KEY=VALUE' assignment, got: {stripped!r}",
+                    source_file=source_label,
                 )
             )
             pending_comments.clear()
@@ -244,6 +249,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
                     line=line_no,
                     code="E002",
                     message=f"Invalid environment variable name: {key!r}",
+                    source_file=source_label,
                 )
             )
             pending_comments.clear()
@@ -265,6 +271,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
                         line=line_no,
                         code="E003",
                         message=f"Unterminated {quote}-quoted value for '{key}'",
+                        source_file=source_label,
                     )
                 )
             end_line = next_idx
@@ -282,6 +289,7 @@ def parse_env_text(text: str, path: Path | None = None) -> EnvFile:
                 line=line_no,
                 end_line=end_line,
                 raw_value=raw_value,
+                source_file=source_label,
                 quote=quote,
                 exported=exported,
                 annotation=pending_annotation,
@@ -298,3 +306,35 @@ def parse_env_file(path: Path) -> EnvFile:
     """Read and parse a .env file from disk."""
     content = path.read_text(encoding="utf-8")
     return parse_env_text(content, path=path)
+
+
+def merge_env_files(files: Sequence[EnvFile]) -> EnvFile:
+    """Merge multiple .env layers in order (later layers override earlier ones).
+
+    Each resulting EnvEntry preserves its originating `source_file` and `line`
+    so diagnostics report the exact layer where a value was set.
+    """
+    if not files:
+        return EnvFile(path=None)
+
+    merged_map: dict[str, EnvEntry] = {}
+    ordered_keys: list[str] = []
+    all_issues: list[ParseIssue] = []
+
+    for env_layer in files:
+        layer_label = str(env_layer.path) if env_layer.path is not None else None
+        for issue in env_layer.issues:
+            all_issues.append(
+                issue if issue.source_file is not None else replace(issue, source_file=layer_label)
+            )
+        for entry in env_layer.entries:
+            tagged = (
+                entry if entry.source_file is not None else replace(entry, source_file=layer_label)
+            )
+            if tagged.key not in merged_map:
+                ordered_keys.append(tagged.key)
+            merged_map[tagged.key] = tagged
+
+    merged_entries = [merged_map[k] for k in ordered_keys]
+    primary_path = files[0].path
+    return EnvFile(path=primary_path, entries=merged_entries, issues=all_issues)

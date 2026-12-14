@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from dotdrift.engine import check_project, diff_env_files, scan_codebase, sync_example_file
+from dotdrift.engine import (
+    check_project,
+    diff_env_files,
+    run_with_env,
+    scan_codebase,
+    sync_example_file,
+)
 from dotdrift.models import (
     CheckReport,
     CodeReference,
@@ -17,9 +23,9 @@ from dotdrift.models import (
     Severity,
     SyncResult,
 )
-from dotdrift.parser import parse_env_file, parse_env_text
+from dotdrift.parser import merge_env_files, parse_env_file, parse_env_text
 
-__version__ = "0.1.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "CheckReport",
@@ -37,8 +43,10 @@ __all__ = [
     "__version__",
     "check_project",
     "diff_env_files",
+    "merge_env_files",
     "parse_env_file",
     "parse_env_text",
+    "run_with_env",
     "scan_codebase",
     "sync_example_file",
 ]

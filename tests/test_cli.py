@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -125,3 +126,157 @@ def test_cli_scan_and_fail_on_warning(tmp_path: Path, capsys: pytest.CaptureFixt
     rc_warn_fail = main(["check", str(tmp_path), "--fail-on-warning", "--no-color"])
     capsys.readouterr()
     assert rc_warn_fail == 1
+
+
+def test_cli_layered_env_and_sarif_output_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".env.example").write_text(
+        "# @dotdrift type=port required=true\nPORT=8000\n# @dotdrift required=true secret=true\nAPI_KEY=your-api-key-here\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("PORT=8000\nAPI_KEY=your-api-key-here\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text(
+        "API_KEY=real_local_secret_value_12345\n", encoding="utf-8"
+    )
+
+    # Layering .env + .env.local satisfies API_KEY without duplicate or placeholder warnings
+    rc_ok = main(
+        [
+            "check",
+            str(tmp_path),
+            "--env",
+            ".env",
+            "--env",
+            ".env.local",
+            "--fail-on-warning",
+            "--no-color",
+        ]
+    )
+    capsys.readouterr()
+    assert rc_ok == 0
+
+    # Break PORT in .env.local and export SARIF to file
+    (tmp_path / ".env.local").write_text(
+        "PORT=bad\nAPI_KEY=real_local_secret_value_12345\n", encoding="utf-8"
+    )
+    sarif_path = tmp_path / "reports" / "dotdrift.sarif"
+    rc_bad = main(
+        [
+            "check",
+            str(tmp_path),
+            "--env",
+            ".env",
+            "--env",
+            ".env.local",
+            "--format",
+            "sarif",
+            "--output",
+            str(sarif_path),
+        ]
+    )
+    capsys.readouterr()
+    assert rc_bad == 1
+    sarif_data = json.loads(sarif_path.read_text(encoding="utf-8"))
+    loc = sarif_data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert loc["artifactLocation"]["uri"] == ".env.local"
+    assert loc["region"]["startLine"] == 1
+
+
+def test_cli_run_validates_and_injects_layered_env(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env.example").write_text(
+        "# @dotdrift type=port required=true\nPORT=8000\nGREETING=hello\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("PORT=8080\nGREETING=base\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("GREETING=override_val\n", encoding="utf-8")
+
+    out_marker = tmp_path / "captured.txt"
+    script = (
+        "import os, pathlib; "
+        f"pathlib.Path(r'{out_marker}').write_text("
+        "os.environ['PORT'] + ':' + os.environ['GREETING'], encoding='utf-8')"
+    )
+    rc = main(
+        [
+            "run",
+            "--path",
+            str(tmp_path),
+            "--env",
+            ".env",
+            "--env",
+            ".env.local",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert out_marker.read_text(encoding="utf-8") == "8080:override_val"
+
+    # Respect --no-override when host env already defines GREETING
+    monkeypatch.setenv("GREETING", "from_host")
+    rc_no_ov = main(
+        [
+            "run",
+            "--path",
+            str(tmp_path),
+            "--env",
+            ".env",
+            "--env",
+            ".env.local",
+            "--no-override",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_no_ov == 0
+    assert out_marker.read_text(encoding="utf-8") == "8080:from_host"
+
+    # Blocks command execution when contract fails
+    (tmp_path / ".env").write_text("PORT=notaport\nGREETING=base\n", encoding="utf-8")
+    out_marker.unlink()
+    rc_blocked = main(
+        [
+            "run",
+            "--path",
+            str(tmp_path),
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    err = capsys.readouterr().err
+    assert rc_blocked == 1
+    assert "DD301" in err
+    assert not out_marker.exists()
+
+    # --allow-drift warns but still executes command
+    rc_allowed = main(
+        [
+            "run",
+            "--path",
+            str(tmp_path),
+            "--allow-drift",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_allowed == 0
+    assert out_marker.exists()
+
+    # Missing command exits with code 2
+    rc_nocmd = main(["run", "--path", str(tmp_path)])
+    capsys.readouterr()
+    assert rc_nocmd == 2

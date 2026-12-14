@@ -23,13 +23,14 @@ Environment files silently drift out of sync across teams, branches, and deploym
 
 ## Features
 
-- **Typed `.env` Contracts**: Declare validation rules directly inside `.env.example` via inline `# @dotdrift ...` comments, or centrally in `.dotdrift.toml` / `pyproject.toml` (`[tool.dotdrift]`).
+- **Typed `.env` Contracts & Layering**: Declare validation rules directly inside `.env.example` via inline `# @dotdrift ...` comments, or centrally in `.dotdrift.toml` / `pyproject.toml` (`[tool.dotdrift]`), with layered override chains (`--env .env --env .env.local` or `env_files = [...]`).
 - **Rich Built-in Validators**: `str`, `int`, `float`, `bool`, `port`, `url`, `email`, `json`, `ip`, `host`, `path`, plus `required`, `enum`, `pattern`, `min`/`max`, `min_length`/`max_length`, and unchanged-placeholder detection.
 - **Template Secret-Leak Guard**: Scans `.env.example` for real provider tokens (OpenAI, Anthropic, GitHub, AWS, Google, Stripe, Slack, SendGrid, JWT, PEM keys), embedded URL passwords, and high-entropy secrets—while respecting standard placeholders.
-- **Multi-Language Code Drift Scanner**: Uses Python's **AST** (zero comment/string false positives) plus JavaScript/TypeScript, Go, and Docker Compose scanners to detect environment variables referenced in code that are missing from `.env.example`.
+- **Multi-Language Code Drift Scanner**: Uses Python's **AST** (zero comment/string false positives) plus JavaScript/TypeScript, Go, Rust, Java, Dockerfile, Docker Compose, and GitHub Actions workflow scanners to detect environment variables referenced in code that are missing from `.env.example`.
+- **Validated Runner (`dotdrift run`)**: Validates your `.env` layers against the contract before injecting them into a child command (`dotdrift run -- uvicorn app:app`).
 - **Safe `.env.example` Sync**: Generates or updates `.env.example` from `.env`, preserving comments and `@dotdrift` annotations while automatically replacing real secrets with clean placeholders.
 - **Secret-Safe Diff**: Compares two `.env` files (e.g. staging vs. production) with sensitive values masked by default.
-- **CI & `pre-commit` Native**: Supports `--example-only`, `--format json`, `--format github` (inline PR annotations), and ready-to-use `.pre-commit-hooks.yaml`.
+- **CI, SARIF 2.1.0 & `pre-commit` Native**: Supports `--example-only`, `--format json`, `--format github` (inline PR annotations), `--format sarif --output dotdrift.sarif` (GitHub Code Scanning), and ready-to-use `.pre-commit-hooks.yaml`.
 
 ## Installation
 
@@ -72,11 +73,17 @@ OPENAI_API_KEY=your-openai-api-key-here
 # Full local check (.env vs .env.example + schema rules + secret audit)
 dotdrift check
 
+# Layered env files (later files override earlier ones)
+dotdrift check --env .env --env .env.local
+
 # Include static source-code drift scanning
 dotdrift check --scan
 
 # CI mode (when .env is gitignored): audit .env.example + secrets + code drift
 dotdrift check --example-only --scan --format github
+
+# Export SARIF 2.1.0 for GitHub Code Scanning / Security tab
+dotdrift check --example-only --scan --format sarif --output dotdrift.sarif
 ```
 
 Example output:
@@ -94,7 +101,11 @@ Summary: 2 error(s), 1 warning(s)
 ### 3. Other Commands
 
 ```bash
-# Scan source code against .env.example (Python AST, JS/TS, Go, Docker Compose)
+# Validate .env layers, inject variables, and run your dev command
+dotdrift run -- uvicorn app.main:app --reload
+dotdrift run --env .env --env .env.local -- pytest -q
+
+# Scan source code against .env.example (Python AST, JS/TS, Go, Rust, Java, Docker, GitHub Actions)
 dotdrift scan
 
 # Compare two env files safely (sensitive values masked by default)
@@ -116,7 +127,7 @@ dotdrift init
 
 ```toml
 # .dotdrift.toml
-env_file = ".env"
+env_files = [".env", ".env.local"]
 example_file = ".env.example"
 strict_extra = false
 check_secrets = true
@@ -166,11 +177,17 @@ min_length = 24
 
 ## CI & `pre-commit` Integration
 
-### GitHub Actions
+### GitHub Actions & Code Scanning (SARIF)
 
 ```yaml
 - name: Audit .env contract & code drift
-  run: dotdrift check --example-only --scan --format github
+  run: dotdrift check --example-only --scan --format sarif --output dotdrift.sarif
+
+- name: Upload SARIF to GitHub Security tab
+  if: always()
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: dotdrift.sarif
 ```
 
 ### `pre-commit`
@@ -180,7 +197,7 @@ Add to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/PC-LHC1222/dotdrift
-    rev: v0.1.0
+    rev: v1.1.0
     hooks:
       - id: dotdrift-check
       - id: dotdrift-scan

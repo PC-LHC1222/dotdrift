@@ -77,3 +77,64 @@ def test_scan_directory_multi_language_and_ignores(tmp_path: Path) -> None:
     assert "PATH" not in keys
     assert "SHOULD_BE_IGNORED" not in keys
     assert "SCRIPT_ONLY" not in keys
+
+
+def test_scan_rust_java_dockerfile_and_github_actions(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.rs").write_text(
+        '// std::env::var("IGNORED_RUST")\n'
+        'let a = std::env::var("RUST_DB_URL");\n'
+        'let b = env::var_os("RUST_TOKEN");\n'
+        'let c = option_env!("RUST_BUILD_TAG");\n'
+        'let d = env!("RUST_REQUIRED");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "App.java").write_text(
+        '// System.getenv("IGNORED_JAVA")\nString k = System.getenv("JAVA_API_KEY");\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "Dockerfile").write_text(
+        "# ARG IGNORED_DOCKER\n"
+        "FROM python:3.12-slim\n"
+        "ARG BUILD_COMMIT\n"
+        "ENV APP_PORT=8080 WORKER_COUNT=4\n"
+        "ENV LEGACY_FLAG enabled\n"
+        "RUN echo ${DEPLOY_REGION}\n",
+        encoding="utf-8",
+    )
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "deploy.yml").write_text(
+        "name: Deploy\n"
+        "jobs:\n"
+        "  deploy:\n"
+        "    steps:\n"
+        "      - run: echo hi\n"
+        "        env:\n"
+        "          TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+        "          KEY: ${{ secrets.DEPLOY_API_KEY }}\n"
+        "          TIER: ${{ env.RELEASE_TIER }}\n",
+        encoding="utf-8",
+    )
+
+    refs, count = scan_directory(tmp_path)
+    assert count == 4
+    keys = {ref.key for ref in refs}
+    assert keys == {
+        "RUST_DB_URL",
+        "RUST_TOKEN",
+        "RUST_BUILD_TAG",
+        "RUST_REQUIRED",
+        "JAVA_API_KEY",
+        "BUILD_COMMIT",
+        "APP_PORT",
+        "WORKER_COUNT",
+        "LEGACY_FLAG",
+        "DEPLOY_REGION",
+        "DEPLOY_API_KEY",
+        "RELEASE_TIER",
+    }
+    assert "IGNORED_RUST" not in keys
+    assert "IGNORED_JAVA" not in keys
+    assert "IGNORED_DOCKER" not in keys
+    assert "GITHUB_TOKEN" not in keys

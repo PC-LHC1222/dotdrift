@@ -13,6 +13,7 @@ from dotdrift.engine import (
     check_project,
     diff_env_files,
     generate_init_toml,
+    run_with_env,
     scan_codebase,
     sync_example_file,
 )
@@ -48,7 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate .env against .env.example, schema rules, secrets, and optionally code",
     )
     p_check.add_argument("path", nargs="?", default=".", help="Project root directory (default: .)")
-    p_check.add_argument("--env", dest="env_file", default=None, help="Path to .env file")
+    p_check.add_argument(
+        "--env",
+        dest="env_files",
+        action="append",
+        default=None,
+        help="Path to .env file (repeatable; later files override earlier ones)",
+    )
     p_check.add_argument(
         "--example", dest="example_file", default=None, help="Path to .env.example file"
     )
@@ -80,9 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument(
         "--format",
-        choices=("terminal", "json", "github"),
+        choices=("terminal", "json", "github", "sarif"),
         default="terminal",
         help="Output format (default: terminal)",
+    )
+    p_check.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write formatted report to a file (useful with --format sarif or json)",
     )
     p_check.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
 
@@ -129,9 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_scan.add_argument(
         "--format",
-        choices=("terminal", "json", "github"),
+        choices=("terminal", "json", "github", "sarif"),
         default="terminal",
         help="Output format (default: terminal)",
+    )
+    p_scan.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write formatted report to a file (useful with --format sarif or json)",
     )
     p_scan.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
 
@@ -168,6 +187,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
 
+    # --- run ---
+    p_run = subparsers.add_parser(
+        "run",
+        help="Validate .env layers, inject variables, and execute a command",
+    )
+    p_run.add_argument(
+        "--path",
+        default=".",
+        help="Project root directory (default: .)",
+    )
+    p_run.add_argument(
+        "--env",
+        dest="env_files",
+        action="append",
+        default=None,
+        help="Path to .env file (repeatable; later files override earlier ones)",
+    )
+    p_run.add_argument(
+        "--example", dest="example_file", default=None, help="Path to .env.example file"
+    )
+    p_run.add_argument("--config", type=Path, default=None, help="Explicit config TOML file")
+    p_run.add_argument(
+        "--no-override",
+        action="store_true",
+        help="Do not overwrite variables already set in the host environment",
+    )
+    p_run.add_argument(
+        "--allow-drift",
+        action="store_true",
+        help="Warn about contract issues but still execute the command",
+    )
+    p_run.add_argument(
+        "--fail-on-warning",
+        action="store_true",
+        help="Block command execution if warnings are reported",
+    )
+    p_run.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    p_run.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        help="Command to execute (prefix with `--`, e.g. `dotdrift run -- pytest`)",
+    )
+
     # --- init ---
     p_init = subparsers.add_parser(
         "init",
@@ -197,9 +259,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "check":
+            root_path = Path(args.path).resolve()
             report = check_project(
-                root=args.path,
-                env_file=args.env_file,
+                root=root_path,
+                env_file=args.env_files,
                 example_file=args.example_file,
                 config_path=args.config,
                 example_only=args.example_only,
@@ -207,8 +270,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strict_extra=True if args.strict_extra else None,
                 check_secrets=False if args.no_secrets else None,
             )
-            output = format_check_report(report, fmt=args.format, no_color=args.no_color)
-            if output:
+            output = format_check_report(
+                report,
+                fmt=args.format,
+                no_color=args.no_color,
+                tool_version=__version__,
+                base_dir=root_path,
+            )
+            if args.output is not None:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(output + ("\n" if output else ""), encoding="utf-8")
+            elif output:
                 print(output)
             if report.error_count > 0:
                 return 1
@@ -227,16 +299,58 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1 if diff_rep.has_differences else 0
 
         if args.command == "scan":
+            root_path = Path(args.path).resolve()
             scan_rep = scan_codebase(
-                root=args.path,
+                root=root_path,
                 example_file=args.example_file,
                 config_path=args.config,
                 include_system_vars=args.include_system,
             )
-            output = format_scan_report(scan_rep, fmt=args.format, no_color=args.no_color)
-            if output:
+            output = format_scan_report(
+                scan_rep,
+                fmt=args.format,
+                no_color=args.no_color,
+                tool_version=__version__,
+                base_dir=root_path,
+            )
+            if args.output is not None:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(output + ("\n" if output else ""), encoding="utf-8")
+            elif output:
                 print(output)
             return 1 if scan_rep.undeclared else 0
+
+        if args.command == "run":
+            cmd_args = list(args.cmd)
+            if cmd_args and cmd_args[0] == "--":
+                cmd_args = cmd_args[1:]
+            if not cmd_args:
+                print(
+                    "Error: No command specified. Usage: dotdrift run [options] -- <command>",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                run_report, exit_code = run_with_env(
+                    command=cmd_args,
+                    root=args.path,
+                    env_file=args.env_files,
+                    example_file=args.example_file,
+                    config_path=args.config,
+                    override=not args.no_override,
+                    allow_drift=args.allow_drift,
+                    fail_on_warning=args.fail_on_warning,
+                )
+            except FileNotFoundError as exc:
+                if exc.filename == cmd_args[0]:
+                    print(f"Error: Command not found: {cmd_args[0]}", file=sys.stderr)
+                    return 127
+                raise
+            if run_report.findings:
+                err_out = format_check_report(run_report, fmt="terminal", no_color=args.no_color)
+                if err_out:
+                    print(err_out, file=sys.stderr)
+            return exit_code
 
         if args.command == "sync":
             result = sync_example_file(

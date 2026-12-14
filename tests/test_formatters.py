@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from dotdrift.formatters import format_check_report, format_diff_report, format_scan_report
 from dotdrift.models import (
@@ -92,3 +93,37 @@ def test_format_diff_and_scan_json() -> None:
     )
     scan_json = json.loads(format_scan_report(scan_rep, fmt="json"))
     assert scan_json["undeclared"] == ["FOO"]
+
+
+def test_format_sarif_output(tmp_path: Path) -> None:
+    example = tmp_path / ".env.example"
+    report = CheckReport(
+        env_file=None,
+        example_file=str(example),
+        findings=[
+            Finding(
+                code="DD401",
+                severity=Severity.ERROR,
+                key="OPENAI_API_KEY",
+                file=str(example),
+                line=4,
+                message="Possible real OpenAI API key found in template",
+                hint="Replace with placeholder",
+            )
+        ],
+    )
+    sarif = json.loads(
+        format_check_report(report, fmt="sarif", tool_version="1.1.0", base_dir=tmp_path)
+    )
+    assert sarif["version"] == "2.1.0"
+    run = sarif["runs"][0]
+    assert run["tool"]["driver"]["name"] == "dotdrift"
+    assert run["tool"]["driver"]["version"] == "1.1.0"
+    assert run["tool"]["driver"]["rules"][0]["id"] == "DD401"
+    assert "security" in run["tool"]["driver"]["rules"][0]["properties"]["tags"]
+    res = run["results"][0]
+    assert res["ruleId"] == "DD401"
+    assert res["level"] == "error"
+    phys = res["locations"][0]["physicalLocation"]
+    assert phys["artifactLocation"]["uri"] == ".env.example"
+    assert phys["region"]["startLine"] == 4

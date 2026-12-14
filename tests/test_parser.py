@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from dotdrift.parser import parse_env_file, parse_env_text
+from dotdrift.parser import merge_env_files, parse_env_file, parse_env_text
 
 
 def test_parse_basic_and_export_and_comments() -> None:
@@ -98,3 +98,20 @@ def test_parse_env_file_from_disk(tmp_path: Path) -> None:
     assert parsed.path == p
     assert parsed.as_dict()["KEY"].value == "value"
     assert parsed.as_dict()["OTHER"].value == "123"
+
+
+def test_merge_env_files_preserves_override_order_and_sources(tmp_path: Path) -> None:
+    base = tmp_path / ".env"
+    local = tmp_path / ".env.local"
+    base.write_text("PORT=8000\nAPI_KEY=placeholder\n", encoding="utf-8")
+    local.write_text("API_KEY=real_local_key\nDEBUG=true\n", encoding="utf-8")
+
+    merged = merge_env_files([parse_env_file(base), parse_env_file(local)])
+    m = merged.as_dict()
+    assert list(merged.keys) == ["PORT", "API_KEY", "DEBUG"]
+    assert m["PORT"].value == "8000"
+    assert m["PORT"].source_file == str(base)
+    assert m["API_KEY"].value == "real_local_key"
+    assert m["API_KEY"].source_file == str(local)
+    assert m["DEBUG"].value == "true"
+    assert m["DEBUG"].source_file == str(local)
